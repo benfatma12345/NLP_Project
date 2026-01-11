@@ -1,0 +1,13 @@
+venv/
+.env
+*.pyc
+/models/*
+!/models/.gitkeep
+
+document_history.py
+fast_Step4.py
+nlp/
+mcp_server/
+hr_documents/
+.vscode/
+__pycache__/
