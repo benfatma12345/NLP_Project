@@ -1,5 +1,5 @@
 from sentence_transformers import SentenceTransformer
-from typing import List, Dict  # ✅ AJOUTEZ CETTE LIGNE
+from typing import List, Dict  #  AJOUTEZ CETTE LIGNE
 import numpy as np
 from sentence_transformers import CrossEncoder
 
@@ -16,7 +16,7 @@ def generate_embeddings(text_chunks):
 
 def split_text(text, max_length=500, overlap=100):
     """
-    Découpage intelligent avec chevauchement pour préserver le contexte NLP.
+    Découpage intelligent avec chevauchement pour préserver le contexte.
     """
     paragraphs = [p.strip() for p in text.split("\n") if p.strip()]
     chunks = []

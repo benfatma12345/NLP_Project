@@ -16,44 +16,6 @@ from search.search_logic import search_similar_chunks
 app = Flask(__name__)
 CORS(app)
 init_db()
-@app.route('/search', methods=['POST'])
-def search():
-    data = request.json
-    query = data.get('query')
-    
-    if not query:
-        return jsonify({"error": "No query provided"}), 400
-
-    try:
-        # 1. Recherche les documents les plus pertinents (Aspect NLP : Similarité)
-        # On récupère les 3 meilleurs chunks
-        results = search_similar_chunks(query, top_k=3)
-        
-        # 2. Construire le contexte pour le LLM
-        context = "\n\n".join([r['text_chunk'] for r in results])
-        
-        # 3. Créer le prompt final
-        prompt = f"""Tu es un assistant intelligent. Réponds à la question en utilisant UNIQUEMENT le contexte fourni.
-        
-        CONTEXTE:
-        {context}
-        
-        QUESTION:
-        {query}
-        
-        RÉPONSE:"""
-        
-        # 4. Appeler le LLM (Together AI / Mistral)
-        answer = ask_llm(prompt)
-        
-        return jsonify({
-            "answer": answer,
-            "sources": results # On renvoie aussi les sources pour l'interface
-        })
-
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
 
 
 @app.route('/process-documents', methods=['POST'])

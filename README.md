@@ -494,3 +494,5 @@ E --> G[Réponse JSON MCP]
 G --> H[Conversion en réponse lisible]
 H --> A[Utilisateur]
 ```
+
+

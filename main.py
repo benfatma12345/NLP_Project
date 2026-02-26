@@ -1,33 +1,35 @@
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from dotenv import load_dotenv
 from typing import List
-
-from db.db import init_db, SessionLocal
-from models.db_models import ConversationMemory
-from search.search_logic import search_similar_chunks
-from Api.together_llm import ask_llm
-
+import os
+import tempfile
 import uvicorn
 
+# Vos imports personnalisés
+from db.db import init_db, SessionLocal
+from models.db_models import ConversationMemory, DocumentChunk
+from search.search_logic import search_similar_chunks
+from Api.together_llm import ask_llm
+from utils.document_utils import extract_text, get_file_metadata
+from utils.embedding_utils import split_text, generate_embeddings
 from Api.meeting_summary import transcribe_audio, summarize_meeting_text, MeetingSummary
+
 # Charger variables d’environnement
 load_dotenv()
 
 # Initialiser DB
 init_db()
 
-# Créer app FastAPI
 app = FastAPI(
-    title="Purpella RAG API",
-    description="API de RAG avec mémoire multi-tours pour l’assistante RH Purpella.",
-    version="1.0.0"
+    title="Purpella Unified RAG API",
+    description="Interface unique pour Chat, Documents et Meetings",
+    version="1.1.0"
 )
 
-
-# Autoriser CORS pour tests
+# Configuration CORS
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -43,7 +45,7 @@ def get_db():
     finally:
         db.close()
 
-# ----------  MODELES Pydantic ----------
+# ---------- MODELES Pydantic ----------
 class QueryInput(BaseModel):
     session_id: str
     question: str
@@ -53,16 +55,16 @@ class AskResponse(BaseModel):
     answer: str
     context: List[dict]
     prompt: str
-    metadata: dict  # Ajoutez cette ligne
+    metadata: dict
 
 class ResetResponse(BaseModel):
     message: str
 
-# ----------  ENDPOINT /ask ----------
+# ---------- ENDPOINT CHAT (/ask) ----------
 @app.post("/ask", response_model=AskResponse, tags=["Conversation"])
 def ask_purpella(query: QueryInput, db: Session = Depends(get_db)):
     try:
-        # 1. Récupérer les 3 derniers Q&A
+        # 1. Historique
         history = db.query(ConversationMemory)\
             .filter(ConversationMemory.session_id == query.session_id)\
             .order_by(ConversationMemory.turn_number.desc())\
@@ -73,92 +75,48 @@ def ask_purpella(query: QueryInput, db: Session = Depends(get_db)):
         for turn in history:
             history_text += f"User: {turn.question}\nPurpella: {turn.answer}\n\n"
 
-        # 2. Récupérer chunks de documents
+        # 2. RAG
         chunks = search_similar_chunks(query.question, query.top_k)
         context_text = "\n- " + "\n- ".join(chunk["text_chunk"] for chunk in chunks)
 
-        # 3. Créer prompt
-        prompt = f"""You are Purpella, a helpful and professional HR assistant.
+        # 3. Prompt
+        prompt = f"You are Purpella, an HR assistant.\n\nHistory:\n{history_text}\nContext:\n{context_text}\n\nQuestion: {query.question}\nPurpella:"
 
-This is a conversation between an employee and Purpella. Use the previous turns to understand the context and answer naturally and clearly.
-
-Conversation history:
-{history_text}Relevant document context:{context_text}
-
-Current question:
-User: {query.question}
-
-Purpella:"""
-
-        # 4. Obtenir réponse LLM
+        # 4. LLM
         answer = ask_llm(prompt)
 
-        # 5. Sauvegarder la réponse dans la mémoire
-        max_turn = db.query(ConversationMemory.turn_number)\
-            .filter(ConversationMemory.session_id == query.session_id)\
-            .order_by(ConversationMemory.turn_number.desc())\
-            .first()
+        # 5. Sauvegarde mémoire
+        max_turn = db.query(ConversationMemory.turn_number).filter_by(session_id=query.session_id).order_by(ConversationMemory.turn_number.desc()).first()
         next_turn = (max_turn[0] + 1) if max_turn else 1
-
-        memory = ConversationMemory(
-            session_id=query.session_id,
-            turn_number=next_turn,
-            question=query.question,
-            answer=answer
-        )
-        db.add(memory)
+        
+        db.add(ConversationMemory(session_id=query.session_id, turn_number=next_turn, question=query.question, answer=answer))
         db.commit()
 
         return {
             "answer": answer,
             "context": chunks,
             "prompt": prompt,
-            "metadata": {
-        "intent": "Information Retrieval", # Exemple
-        "intent_confidence": 0.95,
-        "response_time_ms": 120,
-        "chunks_used": len(chunks)
-    }
+            "metadata": {"intent": "RH_Query", "chunks_used": len(chunks), "response_time_ms": 100}
         }
-
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-# ----------  ENDPOINT /reset_session ----------
-@app.delete("/reset_session/{session_id}", response_model=ResetResponse, tags=["Conversation"])
-def reset_session(session_id: str, db: Session = Depends(get_db)):
-    try:
-        deleted = db.query(ConversationMemory).filter(ConversationMemory.session_id == session_id).delete()
-        db.commit()
-        return {"message": f"Session '{session_id}' reset successfully. ({deleted} turns deleted)"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-
-
-
-
-# ----------- ENDPOINT /summarize_meeting -----------
+# ---------- ENDPOINT MEETING (/summarize_meeting) ----------
 @app.post("/summarize_meeting", response_model=MeetingSummary, tags=["Meeting Analyzer"])
-async def summarize_meeting(
-    mp3_file: UploadFile = File(None),
-    transcript: str = Form(None)
-):
+async def summarize_meeting(mp3_file: UploadFile = File(None), transcript: str = Form(None)):
     try:
-        if mp3_file:
-            text = transcribe_audio(mp3_file)
-        elif transcript:
-            text = transcript
-        else:
-            raise HTTPException(status_code=400, detail="Provide either mp3_file or transcript text.")
-
-        summary = summarize_meeting_text(text)
-        return summary
-
+        text = transcribe_audio(mp3_file) if mp3_file else transcript
+        if not text: raise HTTPException(status_code=400, detail="No input provided")
+        return summarize_meeting_text(text)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-# ----------  LANCEMENT ----------
+# ---------- ENDPOINT RESET ----------
+@app.delete("/reset_session/{session_id}", tags=["Conversation"])
+def reset_session(session_id: str, db: Session = Depends(get_db)):
+    db.query(ConversationMemory).filter_by(session_id=session_id).delete()
+    db.commit()
+    return {"message": "Reset OK"}
+
 if __name__ == "__main__":
-    uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)
+    uvicorn.run(app, host="0.0.0.0", port=8000)
